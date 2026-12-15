@@ -44,7 +44,11 @@ When you want every feature, run the script locally:
 - **faster-whisper** (`base` or `small`) for word-level speech transcription
 - **FFmpeg / FFprobe** for probing, trimming, reframing, encoding, and burning captions
 - **OpenCV Haar cascades** for optional face-aware horizontal reframing
-- **Split layout** for gaming Shorts: streamer webcam on top, gameplay below
+- **Full, split, and viral-template layouts** — streamer webcam on top,
+  gameplay below, or a styled Short with a headline, big quote, and branding
+- **Automatic camera punch-ins** planned from audio energy and visual motion
+- **YouTube Shorts titles, descriptions, and hashtags** generated locally for
+  every clip
 - **ASS subtitles** with short phrases, bold outlines, and an active-word highlight
 - **NumPy** audio-energy analysis plus a transparent transcript scoring heuristic
 - **Optional Ollama** local LLM reranking (disabled by default)
@@ -115,7 +119,7 @@ At runtime the following local cache/output locations are also used:
 
 ```
 ~/.cache/viral-clipper/whisper/   # faster-whisper model cache
-output_clips/                     # clips, captions and manifest
+output_clips/                     # clips, captions, metadata and manifest
 ```
 
 ## Tests
@@ -124,8 +128,9 @@ output_clips/                     # clips, captions and manifest
 python -m unittest discover -s tests
 ```
 
-The tests are offline: they cover YouTube URL detection and original-audio /
-resolution selection without contacting YouTube.
+The tests are offline: they cover split/template crops, stable webcam
+detection, camera shot planning, payoff scoring, YouTube metadata generation,
+and YouTube URL/stream selection without contacting YouTube.
 
 ---
 
@@ -233,12 +238,16 @@ The UI lets you:
 
 1. Upload an MP4/MKV/MOV/WebM, paste a local path, or paste a YouTube URL.
 2. Pick a 30, 45, or 60 second target and 1–5 clips.
-3. Choose face-aware or centered reframing, and optionally the split
-   streamer-top / gameplay-bottom layout.
-4. Toggle burned-in captions.
-5. Optionally enable local Ollama reranking.
-6. Preview clips in the gallery and use the gallery download buttons, or
-   download clips/captions/manifest from the files list.
+3. Choose a layout: full frame, split (streamer top / gameplay bottom), or the
+   viral template with headline, big quote, and optional brand overlay.
+4. Keep camera moves on **Auto** for planned punch-ins, or turn them off for a
+   steady frame.
+5. Toggle burned-in captions, and optionally enable local Ollama reranking
+   under **Advanced settings**.
+6. Preview clips in the gallery, read the score/transcript details, and copy
+   ready-to-paste YouTube metadata from the **YouTube metadata** tab.
+7. Download clips, captions, `.youtube.txt` metadata, and the manifest from the
+   files list.
 
 ---
 
@@ -361,19 +370,40 @@ Each run writes directly into the chosen output folder (default
 output_clips/
 ├── myvideo_20261126-071500-a1b2c3_clip01_0032s_0076s.mp4
 ├── myvideo_20261126-071500-a1b2c3_clip01_0032s_0076s.ass
+├── myvideo_20261126-071500-a1b2c3_clip01_0032s_0076s.youtube.txt
 ├── myvideo_20261126-071500-a1b2c3_clip02_0104s_0149s.mp4
 ├── myvideo_20261126-071500-a1b2c3_clip02_0104s_0149s.ass
+├── myvideo_20261126-071500-a1b2c3_clip02_0104s_0149s.youtube.txt
 └── myvideo_20261126-071500-a1b2c3_manifest.json
 ```
 
 - **MP4**: H.264/AAC, 1080×1920, 30 fps, fast-start enabled for social uploads.
 - **ASS**: editable captions, useful for revisions or other editors.
+- **`.youtube.txt`**: title, alternate titles, description, hashtags, and tags
+  for that clip, ready to paste into YouTube Shorts.
 - **JSON**: source metadata, settings, Whisper backend/language, sentence units,
   per-clip scores and breakdowns (including the payoff position), face-tracking
-  status, the planned camera `shots`, and warnings.
+  status, the planned camera `shots`, the generated `youtube` metadata, and
+  warnings.
 
 All clips are non-overlapping and start/end on sentence or clause boundaries,
 with a small amount of padding so speech is not clipped.
+
+### YouTube Shorts titles & descriptions
+
+Every clip gets metadata generated locally from its own transcript — no paid
+API, account, or network request. Each result includes:
+
+- a **title** (roughly 40–72 characters, with a niche emoji when one fits)
+- up to two **alternate titles** for A/B testing
+- a **description** with a two-sentence summary, a retention hook, a
+  layout-aware call to action, and hashtags
+- **hashtags** and comma-separated **tags**, biased toward the detected niche
+  (gaming titles, GTA/Valorant/Fortnite, cooking, fitness, lifestyle, and so on)
+
+The same text is written to `<clip>.youtube.txt`, exposed in the UI's
+**YouTube metadata** tab, and stored under each clip's `youtube` key in the
+manifest.
 
 ---
 

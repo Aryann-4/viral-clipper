@@ -241,6 +241,64 @@ class CameraPlanTests(unittest.TestCase):
         self.assertTrue(any(abs(peak - 11.0) < 0.4 for peak in peaks))
 
 
+class YouTubeMetadataTests(unittest.TestCase):
+    TEXT = (
+        "I tried the 5am morning routine for 30 days and it completely "
+        "changed my energy. Here is the honest truth about waking up early."
+    )
+
+    def test_generates_a_bounded_title_with_emoji(self):
+        metadata = app.generate_youtube_metadata(self.TEXT, layout="full")
+        self.assertLessEqual(len(metadata.title), 76)
+        self.assertGreaterEqual(len(metadata.title), 18)
+        self.assertIn("✨", metadata.title)
+
+    def test_generates_distinct_alternate_titles(self):
+        metadata = app.generate_youtube_metadata(self.TEXT, layout="full")
+        keys = [metadata.title.lower()] + [
+            title.lower() for title in metadata.alternate_titles
+        ]
+        self.assertEqual(len(keys), len(set(keys)))
+        for title in metadata.alternate_titles:
+            self.assertLessEqual(len(title), 72)
+
+    def test_description_has_summary_hook_cta_and_hashtags(self):
+        metadata = app.generate_youtube_metadata(self.TEXT, layout="template")
+        self.assertIn("Watch until the end", metadata.description)
+        self.assertIn("streamer moments", metadata.description)
+        self.assertIn("#Shorts", metadata.description)
+        for hashtag in metadata.hashtags:
+            self.assertIn(hashtag, metadata.description)
+
+    def test_gaming_layout_gets_gaming_hashtags(self):
+        metadata = app.generate_youtube_metadata(
+            "Kai's GTA 6 boss tells fugitives to shoot and shoot yourselves!",
+            layout="template",
+        )
+        self.assertIn("#Gaming", metadata.hashtags)
+        self.assertIn("#GTA", metadata.hashtags)
+        self.assertLessEqual(len(metadata.hashtags), 8)
+
+    def test_text_writer_marks_sections_and_rank(self):
+        metadata = app.generate_youtube_metadata(self.TEXT, layout="full")
+        text = metadata.to_text(rank=2)
+        for heading in ("CLIP 2", "TITLE", "ALTERNATE TITLES", "DESCRIPTION",
+                        "HASHTAGS", "TAGS"):
+            self.assertIn(heading, text)
+        self.assertIn(metadata.title, text)
+        self.assertTrue(text.endswith("\n"))
+
+    def test_falls_back_when_transcript_is_empty(self):
+        metadata = app.generate_youtube_metadata("", layout="full")
+        self.assertTrue(metadata.title)
+        self.assertTrue(metadata.description)
+        self.assertIn("#Shorts", metadata.hashtags)
+
+    def test_round_trips_through_manifest_dict(self):
+        metadata = app.generate_youtube_metadata(self.TEXT, layout="split")
+        restored = app.YouTubeMetadata.from_dict(metadata.to_dict())
+        self.assertEqual(restored.to_dict(), metadata.to_dict())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,6 +334,8 @@ class ClipResult:
     face_tracked: bool
     layout: str = "full"
     shots: list[dict[str, Any]] = field(default_factory=list)
+    youtube: dict[str, Any] = field(default_factory=dict)
+    youtube_path: Path | None = None
 
 
 @dataclass
@@ -372,6 +374,7 @@ class JobResult:
                     "face_tracked": c.face_tracked,
                     "layout": c.layout,
                     "shots": c.shots,
+                    "youtube": c.youtube,
                     "reason": c.llm_reason,
                     "transcript": c.text,
                 }
@@ -2435,6 +2438,273 @@ def auto_quote(text: str | None, max_chars: int = 30) -> str:
     return phrase.upper()
 
 
+YOUTUBE_EMOJI_RULES: tuple[tuple[set[str], str], ...] = (
+    ({"funny", "laugh", "laughing", "hilarious", "joke", "meme"}, "😂"),
+    ({"insane", "crazy", "shocking", "unbelievable", "wild", "clutch"}, "😱"),
+    ({"cook", "cooking", "recipe", "food", "ramen", "baking", "breakfast"}, "🍳"),
+    ({"gym", "fitness", "workout", "training", "lift", "lifting"}, "💪"),
+    ({"money", "business", "sales", "profit", "income", "invest"}, "💰"),
+    ({"gaming", "game", "gameplay", "gamer", "gta", "valorant", "fortnite",
+      "minecraft", "roblox", "warzone", "apex", "fps"}, "🎮"),
+    ({"travel", "trip", "vlog", "beach", "city", "flight"}, "✈️"),
+    ({"skincare", "routine", "grwm", "outfit", "makeup", "aesthetic"}, "✨"),
+)
+YOUTUBE_NICHE_TAGS: dict[str, str] = {
+    "gta": "GTA", "valorant": "Valorant", "fortnite": "Fortnite",
+    "minecraft": "Minecraft", "roblox": "Roblox", "warzone": "Warzone",
+    "apex": "ApexLegends", "fps": "FPS", "clutch": "Clutch",
+    "cooking": "Cooking", "recipe": "Recipe", "food": "Food",
+    "gym": "Gym", "fitness": "Fitness", "workout": "Workout",
+    "skincare": "Skincare", "grwm": "GRWM", "outfit": "Outfit",
+    "vlog": "Vlog", "travel": "Travel", "study": "Study",
+    "money": "Money", "business": "Business", "ai": "AI",
+}
+YOUTUBE_GAMING_WORDS = {
+    "gaming", "game", "gameplay", "gamer", "gta", "valorant", "fortnite",
+    "minecraft", "roblox", "warzone", "apex", "fps", "clutch", "stream",
+    "streamer", "twitch", "kill", "kills", "boss",
+}
+
+
+@dataclass
+class YouTubeMetadata:
+    title: str
+    alternate_titles: list[str]
+    description: str
+    hashtags: list[str]
+    tags: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "alternate_titles": list(self.alternate_titles),
+            "description": self.description,
+            "hashtags": list(self.hashtags),
+            "tags": list(self.tags),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "YouTubeMetadata":
+        return cls(
+            title=str(data.get("title", "")),
+            alternate_titles=list(data.get("alternate_titles", [])),
+            description=str(data.get("description", "")),
+            hashtags=list(data.get("hashtags", [])),
+            tags=list(data.get("tags", [])),
+        )
+
+    def to_text(self, rank: int | None = None) -> str:
+        heading = f"CLIP {rank}\n" if rank is not None else ""
+        lines = [heading + "TITLE", self.title, "", "ALTERNATE TITLES"]
+        lines.extend(
+            f"{index}. {title}"
+            for index, title in enumerate(self.alternate_titles, start=1)
+        )
+        if not self.alternate_titles:
+            lines.append("(none)")
+        lines.extend(["", "DESCRIPTION", self.description, "", "HASHTAGS",
+                      " ".join(self.hashtags), "", "TAGS", ", ".join(self.tags)])
+        return "\n".join(lines).strip() + "\n"
+
+
+def _metadata_sentences(text: str | None) -> list[str]:
+    value = _template_text(text)
+    if not value:
+        return []
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", value) if part.strip()]
+    return sentences or [value]
+
+
+def _metadata_words(text: str | None) -> list[str]:
+    return [word.lower() for word in WORD_TOKEN_RE.findall(_template_text(text))]
+
+
+def _best_metadata_sentence(text: str | None) -> str:
+    sentences = _metadata_sentences(text)
+    if not sentences:
+        return ""
+    highlight_words = HOOK_WORDS | VALUE_WORDS | EMOTION_WORDS
+    mention_words = {"gaming", "game", "gta", "valorant", "fortnite", "shoot",
+                     "money", "fitness", "cook", "vlog"}
+
+    def score(sentence: str) -> float:
+        words = [word.lower() for word in WORD_TOKEN_RE.findall(sentence)]
+        hits = sum(1 for word in words if word in highlight_words or word in mention_words)
+        return (
+            hits * 3.0
+            + sentence.count("!") * 2.0
+            + sentence.count("?")
+            + min(len(words), 14) / 14.0
+        )
+
+    return max(sentences, key=score)
+
+
+_TITLE_WEAK_ENDINGS = {
+    "a", "an", "the", "and", "or", "but", "to", "of", "for", "with", "is",
+    "are", "was", "were", "it", "my", "your", "his", "her", "this", "that",
+    "i", "we", "you", "just", "really", "very", "so", "then", "than",
+}
+
+
+def _trim_title(text: str, max_chars: int = 72) -> str:
+    value = re.sub(r"\s+", " ", (text or "").replace("…", " ")).strip(" .,!?:;-")
+    if len(value) > max_chars:
+        clipped = value[: max_chars + 1]
+        cut = -1
+        for separator in (". ", "! ", "? ", "; ", ", "):
+            index = clipped.rfind(separator)
+            if index >= int(max_chars * 0.55):
+                cut = max(cut, index)
+        value = clipped[:cut] if cut > 0 else clipped.rsplit(" ", 1)[0]
+        words = value.split()
+        while words and words[-1].lower().strip(",.;:!?") in _TITLE_WEAK_ENDINGS:
+            words.pop()
+        value = " ".join(words)
+    return value.strip(" .,!?:;-")
+
+
+def _sentence_case(text: str) -> str:
+    value = _trim_title(text)
+    return value[:1].upper() + value[1:] if value else value
+
+
+def _youtube_emoji(text: str | None) -> str:
+    tokens = set(_metadata_words(text))
+    for words, emoji in YOUTUBE_EMOJI_RULES:
+        if tokens & words:
+            return emoji
+    return ""
+
+
+def youtube_title(text: str | None, max_chars: int = 72) -> str:
+    """Build a concise, click-friendly title from the clip transcript."""
+    sentences = _metadata_sentences(text)
+    first = _sentence_case(sentences[0]) if sentences else ""
+    best = _sentence_case(_best_metadata_sentence(text))
+    combined = ""
+    if len(sentences) > 1:
+        candidate = _sentence_case(f"{sentences[0]} {sentences[1]}")
+        if len(candidate) <= max_chars:
+            combined = candidate
+    complete_candidates = [
+        candidate
+        for candidate in (first, combined, best)
+        if candidate and len(candidate) <= max_chars
+    ]
+    if complete_candidates:
+        highlight_words = HOOK_WORDS | VALUE_WORDS | EMOTION_WORDS
+
+        def candidate_score(candidate: str) -> float:
+            hits = sum(
+                1 for word in WORD_TOKEN_RE.findall(candidate.lower())
+                if word in highlight_words
+            )
+            score = hits * 2.0 + min(len(candidate), 70) / 35.0
+            if len(candidate) < 24:
+                score -= 1.5
+            return score
+
+        title = max(complete_candidates, key=candidate_score)
+    else:
+        title = _trim_title(first or best or auto_headline(text, max_chars), max_chars)
+    title = _trim_title(title, max_chars)
+    emoji = _youtube_emoji(text)
+    if emoji and len(title) + 3 <= 76:
+        title = f"{title} {emoji}"
+    return title or "The moment you missed 🎮"
+
+
+def youtube_alternate_titles(
+    text: str | None, primary: str, max_chars: int = 72
+) -> list[str]:
+    sentences = _metadata_sentences(text)
+    ordered = [
+        _sentence_case(_best_metadata_sentence(text)),
+        _sentence_case(sentences[1]) if len(sentences) > 1 else "",
+        _sentence_case(sentences[0]) if sentences else "",
+    ]
+    candidates: list[str] = []
+    plain_primary = _trim_title(
+        re.sub(r"[^\w\s'!?.,:-]+$", "", primary), max_chars
+    ).lower()
+    for candidate in ordered:
+        trimmed = _trim_title(candidate, max_chars)
+        if not trimmed or trimmed.lower() == plain_primary:
+            continue
+        if trimmed.lower() in {item.lower() for item in candidates}:
+            continue
+        candidates.append(trimmed)
+        if len(candidates) >= 2:
+            break
+    return candidates
+
+
+def youtube_hashtags(text: str | None, layout: str) -> list[str]:
+    tokens = set(_metadata_words(text))
+    tags: list[str] = []
+    if layout in ("split", "template") or tokens & YOUTUBE_GAMING_WORDS:
+        tags.extend(["Gaming", "Gamer", "Gameplay"])
+    for word in _metadata_words(text):
+        tag = YOUTUBE_NICHE_TAGS.get(word)
+        if tag and tag not in tags:
+            tags.append(tag)
+        if len(tags) >= 4:
+            break
+    tags.extend(["Shorts", "YouTubeShorts", "Viral"])
+    seen: set[str] = set()
+    unique: list[str] = []
+    for tag in tags:
+        key = tag.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(tag)
+    return [f"#{tag}" for tag in unique[:8]]
+
+
+def generate_youtube_metadata(
+    text: str | None,
+    *,
+    layout: str = "full",
+    duration: float = 45.0,
+) -> YouTubeMetadata:
+    """Create a title, alternate titles, description, and tags locally."""
+    sentences = _metadata_sentences(text)
+    title = youtube_title(text)
+    alternate_titles = youtube_alternate_titles(text, title)
+    hashtags = youtube_hashtags(text, layout)
+
+    summary = " ".join(sentences[:2]).strip()
+    if len(summary) > 230:
+        summary = summary[:230].rsplit(" ", 1)[0].rstrip(" .,;:-") + "…"
+    if not summary:
+        summary = "A short, unmissable moment from the full video."
+
+    cta = {
+        "template": "Follow for more streamer moments like this.",
+        "split": "Follow for more gameplay highlights.",
+        "full": "Follow for more clips like this.",
+    }.get(layout, "Follow for more clips like this.")
+    description = (
+        f"{summary}\n\n"
+        f"Watch until the end 👀\n\n"
+        f"{cta}\n\n"
+        f"{' '.join(hashtags)}"
+    )
+    tags = [tag.lstrip("#") for tag in hashtags]
+    tags.extend(
+        tag for tag in ("shorts", "youtube shorts", "viral clips", f"{int(duration)}s")
+        if tag not in tags
+    )
+    return YouTubeMetadata(
+        title=title,
+        alternate_titles=alternate_titles,
+        description=description,
+        hashtags=hashtags,
+        tags=tags,
+    )
+
+
 def _wrap_text_lines(text: str, max_chars: int, max_lines: int = 2) -> list[str]:
     """Greedy word wrap for overlay text."""
     words = _template_text(text).split()
@@ -3045,6 +3315,18 @@ def render_clip(
             warnings.append(f"Could not copy editable captions for clip {clip_rank}: {exc}")
             caption_output = None
 
+    youtube_metadata = generate_youtube_metadata(
+        candidate.text, layout=layout, duration=duration
+    )
+    youtube_path = output_dir / f"{clip_stem}.youtube.txt"
+    try:
+        youtube_path.write_text(
+            youtube_metadata.to_text(rank=clip_rank), encoding="utf-8"
+        )
+    except OSError as exc:
+        youtube_path = None  # type: ignore[assignment]
+        warnings.append(f"Could not write YouTube metadata for clip {clip_rank}: {exc}")
+
     return ClipResult(
         rank=clip_rank,
         path=output_path,
@@ -3059,6 +3341,8 @@ def render_clip(
         face_tracked=actual_face_tracking,
         layout=layout,
         shots=applied_shots,
+        youtube=youtube_metadata.to_dict(),
+        youtube_path=youtube_path,
     )
 
 
@@ -3264,6 +3548,8 @@ def create_clips(
                 created_files.append(clip.path)
                 if clip.caption_path:
                     created_files.append(clip.caption_path)
+                if clip.youtube_path:
+                    created_files.append(clip.youtube_path)
 
             manifest = {
                 "job_id": job_id,
@@ -3317,6 +3603,7 @@ def create_clips(
                         "face_tracked": clip.face_tracked,
                         "layout": clip.layout,
                         "shots": clip.shots,
+                        "youtube": clip.youtube,
                         "llm_reason": clip.llm_reason,
                         "transcript": clip.text,
                     }
@@ -3600,10 +3887,97 @@ def launch_ui(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     css = """
-    .vc-header {max-width: 1100px; margin: 0 auto 12px auto;}
-    .vc-sub {opacity: .72; margin-top: -8px;}
-    .vc-note {font-size: .9em; opacity: .75;}
+    .gradio-container {
+        max-width: 1240px !important;
+        margin: 0 auto !important;
+        padding: clamp(10px, 2vw, 22px) !important;
+    }
+    .vc-hero {
+        position: relative;
+        overflow: hidden;
+        padding: clamp(20px, 4vw, 40px);
+        margin-bottom: 18px;
+        border: 1px solid var(--border-color-primary, #e5e7eb);
+        border-radius: 22px;
+        background:
+            radial-gradient(110% 150% at 0% 0%, rgba(124, 92, 255, .20), transparent 55%),
+            radial-gradient(110% 150% at 100% 10%, rgba(35, 213, 171, .14), transparent 50%),
+            var(--background-fill-secondary, #ffffff);
+    }
+    .vc-hero h1 {
+        margin: 0 0 8px 0;
+        font-size: clamp(1.75rem, 4vw, 2.55rem);
+        line-height: 1.1;
+        letter-spacing: -.03em;
+    }
+    .vc-hero p {
+        max-width: 62ch;
+        margin: 0;
+        opacity: .78;
+        font-size: clamp(.95rem, 1.6vw, 1.05rem);
+        line-height: 1.6;
+    }
+    .vc-kicker {
+        margin-bottom: 8px;
+        font-size: .74rem;
+        font-weight: 700;
+        letter-spacing: .13em;
+        text-transform: uppercase;
+        opacity: .6;
+    }
+    .vc-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 16px;
+    }
+    .vc-badge {
+        padding: 5px 11px;
+        border: 1px solid var(--border-color-primary, #e5e7eb);
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--background-fill-primary, #fff) 70%, transparent);
+        font-size: .78rem;
+        font-weight: 600;
+        opacity: .82;
+    }
+    .vc-card {
+        border: 1px solid var(--border-color-primary, #e5e7eb) !important;
+        border-radius: 18px !important;
+        padding: 18px !important;
+        background: var(--background-fill-secondary, #ffffff) !important;
+        box-shadow: 0 10px 30px rgba(15, 23, 42, .06);
+    }
+    .vc-section {
+        margin: 4px 0 2px 0;
+        font-size: .76rem;
+        font-weight: 700;
+        letter-spacing: .1em;
+        text-transform: uppercase;
+        opacity: .55;
+    }
+    .vc-note {
+        font-size: .85rem !important;
+        line-height: 1.55;
+        opacity: .7;
+    }
+    .vc-status {
+        padding: 14px 16px;
+        border: 1px solid var(--border-color-primary, #e5e7eb);
+        border-radius: 14px;
+        background: var(--background-fill-secondary, #ffffff);
+    }
+    .vc-results {
+        margin-top: 12px;
+    }
+    .vc-results .gallery {
+        border-radius: 14px;
+    }
     footer {display: none !important;}
+    @media (max-width: 760px) {
+        .vc-hero {border-radius: 18px;}
+        .vc-card {padding: 14px !important;}
+        .vc-badges {gap: 6px;}
+    }
     """
 
     # Gradio 6 moved theme/css from Blocks() to launch().  Keep this app
@@ -3620,185 +3994,239 @@ def launch_ui(args: argparse.Namespace) -> int:
         blocks_kwargs.update(theme=gr.themes.Soft(), css=css)
 
     with gr.Blocks(title="Viral Clip Forge", **blocks_kwargs) as demo:
-        gr.Markdown(
-            "# 🎬 Viral Clip Forge\n"
-            "Turn one long video into captioned, face-aware vertical shorts — "
-            "100% local and open source.",
-            elem_classes=["vc-header"],
+        gr.HTML(
+            """
+            <section class="vc-hero">
+              <div class="vc-kicker">100% local · open source · no accounts</div>
+              <h1>Viral Clip Forge</h1>
+              <p>Turn one long video into captioned, face-aware 9:16 shorts —
+              complete with ready-to-paste YouTube titles, descriptions, and
+              hashtags for every clip.</p>
+              <div class="vc-badges">
+                <span class="vc-badge">🎬 Full / split / viral template</span>
+                <span class="vc-badge">🎥 Auto camera punch-ins</span>
+                <span class="vc-badge">💬 Word-level captions</span>
+                <span class="vc-badge">📝 YouTube metadata</span>
+                <span class="vc-badge">🔒 Nothing leaves your machine</span>
+              </div>
+            </section>
+            """
         )
-        with gr.Row():
-            with gr.Column(scale=5):
-                gr.Markdown("### 1. Choose your source")
-                with gr.Tabs():
-                    with gr.Tab("📁 Upload / Local file"):
-                        upload = gr.File(
-                            label="Upload video",
-                            file_types=["video", ".mp4", ".mkv", ".mov", ".webm", ".m4v"],
-                            type="filepath",
-                            file_count="single",
+
+        with gr.Row(equal_height=False):
+            with gr.Column(scale=5, min_width=340):
+                with gr.Group(elem_classes=["vc-card"]):
+                    gr.HTML('<div class="vc-section">1 · Source</div>')
+                    with gr.Tabs():
+                        with gr.Tab("📁 Upload / Local file"):
+                            upload = gr.File(
+                                label="Upload video",
+                                file_types=[
+                                    "video", ".mp4", ".mkv", ".mov", ".webm", ".m4v"
+                                ],
+                                type="filepath",
+                                file_count="single",
+                            )
+                            local_path = gr.Textbox(
+                                label="…or paste a local file path",
+                                placeholder="/home/you/Videos/podcast.mp4",
+                                info="A local path takes precedence over the upload.",
+                                lines=1,
+                            )
+                        with gr.Tab("▶️ YouTube URL"):
+                            youtube_url = gr.Textbox(
+                                label="Paste a YouTube video link",
+                                placeholder=(
+                                    "https://www.youtube.com/watch?v=VIDEO_ID"
+                                ),
+                                info=(
+                                    "Local app only. The full video is never "
+                                    "saved — only the audio and the selected "
+                                    "ranges are fetched. Playlists and live "
+                                    "streams are not supported."
+                                ),
+                                lines=2,
+                            )
+
+                    gr.HTML('<div class="vc-section">2 · Clip settings</div>')
+                    with gr.Row():
+                        duration = gr.Radio(
+                            choices=list(SUPPORTED_DURATIONS),
+                            value=45,
+                            label="Clip length (seconds)",
                         )
-                        local_path = gr.Textbox(
-                            label="…or paste a local file path",
-                            placeholder="/home/you/Videos/podcast.mp4",
-                            info="A local path takes precedence over the uploaded file.",
-                            lines=1,
+                        clip_count = gr.Slider(
+                            minimum=1, maximum=MAX_CLIP_COUNT, step=1, value=3,
+                            label="Clips",
                         )
-                    with gr.Tab("▶️ YouTube URL"):
-                        youtube_url = gr.Textbox(
-                            label="Paste a YouTube video link",
-                            placeholder="https://www.youtube.com/watch?v=VIDEO_ID",
-                            info=(
-                                "Works in this local app only. The full video is never "
-                                "saved — only the audio and the selected video ranges "
-                                "are fetched. Playlists and live streams are not supported."
-                            ),
-                            lines=2,
-                        )
-                gr.Markdown(
-                    "### 2. Clip settings"
-                )
-                with gr.Row():
-                    duration = gr.Radio(
-                        choices=list(SUPPORTED_DURATIONS),
-                        value=45,
-                        label="Target clip length (seconds)",
-                    )
-                    clip_count = gr.Slider(
-                        minimum=1, maximum=MAX_CLIP_COUNT, step=1, value=3,
-                        label="Number of clips",
-                    )
-                layout = gr.Radio(
-                    choices=[
-                        ("Full frame", "full"),
-                        ("Split: streamer top / gameplay bottom", "split"),
-                        ("Viral template: headline + big quote + brand", "template"),
-                    ],
-                    value="full",
-                    label="Clip layout",
-                    info=(
-                        "Template mirrors gaming Shorts: a smaller streamer band, "
-                        "headline at the seam, big colored quote, live subtitle, "
-                        "and an optional brand overlay."
-                    ),
-                )
-                facecam_crop = gr.Textbox(
-                    value="",
-                    label="Streamer webcam crop (optional, split/template)",
-                    placeholder="0.70,0.55,0.28,0.40",
-                    info=(
-                        "Normalized x,y,w,h of the webcam in the source. "
-                        "Leave empty to auto-detect the face."
-                    ),
-                    lines=1,
-                )
-                camera = gr.Radio(
-                    choices=[
-                        ("Auto: punch-ins on beats", "auto"),
-                        ("Off: steady frame", "off"),
-                    ],
-                    value="auto",
-                    label="Camera moves",
-                    info=(
-                        "Plans a tight hook, push-ins on loud/action beats, and a "
-                        "wide release for a loopable ending."
-                    ),
-                )
-                with gr.Accordion("Advanced settings", open=False):
-                    model_size = gr.Dropdown(
-                        choices=list(SUPPORTED_MODELS), value="base",
-                        label="Whisper model",
-                        info="base is fastest; small is more accurate but slower.",
-                    )
-                    language = gr.Dropdown(
+                    layout = gr.Radio(
                         choices=[
-                            "Auto", "en", "hi", "es", "fr", "de", "pt", "it",
-                            "ja", "ko", "zh", "ar", "ru", "tr", "id",
+                            ("Full frame", "full"),
+                            (
+                                "Split — streamer top / gameplay bottom",
+                                "split",
+                            ),
+                            (
+                                "Viral template — headline + quote + brand",
+                                "template",
+                            ),
                         ],
-                        value="Auto",
-                        label="Spoken language",
+                        value="full",
+                        label="Clip layout",
+                        info=(
+                            "Template mirrors gaming Shorts: a compact streamer "
+                            "band, headline at the seam, a big colored quote, "
+                            "live subtitle, and an optional brand overlay."
+                        ),
                     )
-                    crop_mode = gr.Radio(
-                        choices=[("Face-aware", "face"), ("Center", "center")],
-                        value="face",
-                        label="Vertical reframing (full-frame layout)",
+                    camera = gr.Radio(
+                        choices=[
+                            ("Auto — punch-ins on beats", "auto"),
+                            ("Off — steady frame", "off"),
+                        ],
+                        value="auto",
+                        label="Camera moves",
+                        info=(
+                            "Plans a tight hook, push-ins on loud/action beats, "
+                            "and a wide release for a loopable ending."
+                        ),
                     )
-                    headline = gr.Textbox(
+                    facecam_crop = gr.Textbox(
                         value="",
-                        label="Template headline (optional)",
-                        placeholder="Generated from the transcript when empty",
-                        info="Shown at the seam in the viral template layout.",
+                        label="Streamer webcam crop (optional)",
+                        placeholder="0.70,0.55,0.28,0.40",
+                        info=(
+                            "Normalized x,y,w,h of the webcam for split/template. "
+                            "Leave empty to auto-detect the face."
+                        ),
                         lines=1,
                     )
-                    quote = gr.Textbox(
-                        value="",
-                        label="Template big quote (optional)",
-                        placeholder="Generated from the transcript when empty",
-                        info="Shown in the gameplay area in the viral template layout.",
-                        lines=2,
-                    )
-                    brand_image = gr.File(
-                        label="Brand overlay image (optional, template layout)",
-                        file_types=["image", ".png", ".webp"],
-                        type="filepath",
-                        file_count="single",
-                    )
-                    brand_width = gr.Slider(
-                        minimum=0.10, maximum=0.80, step=0.01,
-                        value=TEMPLATE_BRAND_WIDTH,
-                        label="Brand overlay width (fraction of frame)",
-                    )
-                    burn_captions = gr.Checkbox(
-                        value=True, label="Burn in bold captions"
-                    )
-                    device = gr.Radio(
-                        choices=["auto", "cpu", "cuda"], value="auto",
-                        label="Whisper device",
-                    )
-                    use_ollama = gr.Checkbox(
-                        value=False,
-                        label="Rerank with local Ollama (optional)",
-                        info="Requires `ollama serve` and a pulled model.",
-                    )
-                    ollama_model = gr.Textbox(
-                        value="llama3.2",
-                        label="Ollama model",
-                        visible=False,
-                    )
-                    use_ollama.change(
-                        lambda enabled: gr.update(visible=bool(enabled)),
-                        inputs=use_ollama,
-                        outputs=ollama_model,
-                    )
+
+                    with gr.Accordion("Advanced settings", open=False):
+                        with gr.Row():
+                            model_size = gr.Dropdown(
+                                choices=list(SUPPORTED_MODELS), value="base",
+                                label="Whisper model",
+                                info="base is fastest; small is more accurate.",
+                            )
+                            language = gr.Dropdown(
+                                choices=[
+                                    "Auto", "en", "hi", "es", "fr", "de", "pt",
+                                    "it", "ja", "ko", "zh", "ar", "ru", "tr", "id",
+                                ],
+                                value="Auto",
+                                label="Spoken language",
+                            )
+                        crop_mode = gr.Radio(
+                            choices=[("Face-aware", "face"), ("Center", "center")],
+                            value="face",
+                            label="Vertical reframing (full-frame layout)",
+                        )
+                        headline = gr.Textbox(
+                            value="",
+                            label="Template headline (optional)",
+                            placeholder="Generated from the transcript when empty",
+                            info="Shown at the seam in the viral template layout.",
+                            lines=1,
+                        )
+                        quote = gr.Textbox(
+                            value="",
+                            label="Template big quote (optional)",
+                            placeholder="Generated from the transcript when empty",
+                            info="Shown in the gameplay area.",
+                            lines=2,
+                        )
+                        with gr.Row():
+                            brand_image = gr.File(
+                                label="Brand overlay (optional)",
+                                file_types=["image", ".png", ".webp"],
+                                type="filepath",
+                                file_count="single",
+                            )
+                            brand_width = gr.Slider(
+                                minimum=0.10, maximum=0.80, step=0.01,
+                                value=TEMPLATE_BRAND_WIDTH,
+                                label="Brand width (fraction of frame)",
+                            )
+                        with gr.Row():
+                            burn_captions = gr.Checkbox(
+                                value=True, label="Burn in bold captions"
+                            )
+                            device = gr.Radio(
+                                choices=["auto", "cpu", "cuda"], value="auto",
+                                label="Whisper device",
+                            )
+                        use_ollama = gr.Checkbox(
+                            value=False,
+                            label="Rerank with local Ollama (optional)",
+                            info="Requires `ollama serve` and a pulled model.",
+                        )
+                        ollama_model = gr.Textbox(
+                            value="llama3.2",
+                            label="Ollama model",
+                            visible=False,
+                        )
+                        use_ollama.change(
+                            lambda enabled: gr.update(visible=bool(enabled)),
+                            inputs=use_ollama,
+                            outputs=ollama_model,
+                        )
+
                 run_button = gr.Button(
-                    "✨ Find & render highlights", variant="primary", size="lg"
+                    "✨ Find & render highlights",
+                    variant="primary",
+                    size="lg",
                 )
                 gr.Markdown(
-                    "Rendering 1080×1920 H.264 clips is CPU-bound and can take a while. "
-                    "The first Whisper run downloads a free model once.",
+                    "Rendering 1080×1920 H.264 clips is CPU-bound and can take "
+                    "a while. The first Whisper run downloads a free model once. "
+                    f"Output goes to `{output_dir}`.",
                     elem_classes=["vc-note"],
                 )
-            with gr.Column(scale=6):
-                gr.Markdown("### Environment")
-                gr.Markdown(env_banner)
-                gr.Markdown(
-                    "### Output\n"
-                    f"Clips, editable `.ass` captions, and a manifest are written to "
-                    f"`{output_dir}`."
-                )
+
+            with gr.Column(scale=6, min_width=340):
                 status = gr.Markdown(
-                    "Ready when you are. Upload a video, paste a local path, or "
-                    "paste a YouTube URL, then press **Find & render highlights**."
+                    "### Ready when you are\n"
+                    "Upload a video, paste a local path, or paste a YouTube URL — "
+                    "then press **Find & render highlights**.",
+                    elem_classes=["vc-status"],
                 )
-                gallery = gr.Gallery(
-                    label="Preview clips",
-                    columns=2,
-                    object_fit="contain",
-                    height="auto",
-                    allow_preview=True,
-                    buttons=["download", "download_all", "fullscreen"],
-                )
-                downloads = gr.Files(label="Download clips, captions & manifest")
-                details = gr.Markdown()
+                with gr.Tabs(elem_classes=["vc-results"]):
+                    with gr.Tab("🎬 Clips"):
+                        gallery = gr.Gallery(
+                            label="Preview clips",
+                            columns=2,
+                            object_fit="contain",
+                            height=480,
+                            allow_preview=True,
+                            buttons=["download", "download_all", "fullscreen"],
+                        )
+                        downloads = gr.Files(
+                            label="Download clips, captions, metadata & manifest"
+                        )
+                    with gr.Tab("📝 Details"):
+                        details = gr.Markdown(
+                            "Clip scores, timings, and transcripts will appear "
+                            "here after a run."
+                        )
+                    with gr.Tab("▶️ YouTube metadata"):
+                        gr.Markdown(
+                            "Ready-to-paste titles, alternate titles, "
+                            "descriptions, and hashtags — generated locally from "
+                            "each clip's transcript. A `.youtube.txt` file is saved "
+                            "next to every clip."
+                        )
+                        metadata_box = gr.Code(
+                            value="",
+                            label="YouTube Shorts metadata",
+                            language="markdown",
+                            lines=18,
+                            wrap_lines=True,
+                            show_line_numbers=False,
+                            buttons=["copy", "download"],
+                        )
+                with gr.Accordion("🩺 Environment check", open=False):
+                    gr.Markdown(env_banner)
 
         def handle_run(
             uploaded_file: Any,
@@ -3821,7 +4249,7 @@ def launch_ui(args: argparse.Namespace) -> int:
             ollama_enabled: bool,
             ollama_name: str,
             progress: Any = gr.Progress(),
-        ) -> tuple[str, list[tuple[str, str]], list[str], str]:
+        ) -> tuple[str, list[tuple[str, str]], list[str], str, str]:
             youtube_value = (youtube_link or "").strip()
             local_value = (local_file_path or "").strip()
             if youtube_value:
@@ -3837,12 +4265,13 @@ def launch_ui(args: argparse.Namespace) -> int:
                     [],
                     [],
                     "",
+                    "",
                 )
             language_value = None if spoken_language in (None, "Auto") else spoken_language
             try:
                 webcam_crop = parse_facecam_crop(webcam_crop_text)
             except ValueError as exc:
-                return _ui_error_message(exc), [], [], ""
+                return _ui_error_message(exc), [], [], "", ""
             settings = ClipSettings(
                 target_duration=int(target_duration),
                 clip_count=int(requested_clips),
@@ -3879,10 +4308,10 @@ def launch_ui(args: argparse.Namespace) -> int:
                 )
             except ClipperError as exc:
                 LOG.error("%s", exc)
-                return _ui_error_message(exc), [], [], ""
+                return _ui_error_message(exc), [], [], "", ""
             except Exception as exc:  # keep the UI responsive on unexpected errors
                 LOG.exception("Unexpected pipeline failure")
-                return _ui_error_message(exc), [], [], ""
+                return _ui_error_message(exc), [], [], "", ""
 
             gallery_items: list[tuple[str, str]] = []
             for clip in result.clips:
@@ -3896,6 +4325,9 @@ def launch_ui(args: argparse.Namespace) -> int:
             download_paths: list[str] = [str(c.path) for c in result.clips]
             download_paths.extend(
                 str(c.caption_path) for c in result.clips if c.caption_path
+            )
+            download_paths.extend(
+                str(c.youtube_path) for c in result.clips if c.youtube_path
             )
             download_paths.append(str(result.manifest_path))
 
@@ -3924,8 +4356,27 @@ def launch_ui(args: argparse.Namespace) -> int:
                     f"| {clip.rank} | {clip.start:6.1f}s | {clip.duration:4.1f}s | "
                     f"{clip.score:4.0f} | {'yes' if clip.face_tracked else '—'} | {snippet} |"
                 )
+            youtube_blocks = [
+                YouTubeMetadata.from_dict(clip.youtube).to_text(rank=clip.rank)
+                for clip in result.clips
+                if clip.youtube
+            ]
+            titles_md = "\n".join(
+                f"- **Clip {clip.rank}:** {clip.youtube.get('title', '')}"
+                for clip in result.clips
+                if clip.youtube
+            )
             details_md = "\n".join(table)
-            return status_md, gallery_items, download_paths, details_md
+            if titles_md:
+                details_md += "\n\n### YouTube titles\n" + titles_md
+            metadata_text = "\n".join(youtube_blocks).strip()
+            return (
+                status_md,
+                gallery_items,
+                download_paths,
+                details_md,
+                metadata_text,
+            )
 
         run_button.click(
             fn=handle_run,
@@ -3935,7 +4386,7 @@ def launch_ui(args: argparse.Namespace) -> int:
                 brand_image, brand_width, burn_captions, device,
                 use_ollama, ollama_model,
             ],
-            outputs=[status, gallery, downloads, details],
+            outputs=[status, gallery, downloads, details, metadata_box],
             api_name="create_clips",
             show_progress="full",
         )
