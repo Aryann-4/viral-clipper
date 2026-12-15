@@ -285,6 +285,16 @@ python app.py --cli \
   --brand-image ./brand.png \
   --clips 3
 
+# Auto camera moves: hook push-in + beat-synced punch-ins
+python app.py --cli \
+  --input stream.mp4 \
+  --layout template \
+  --camera auto \
+  --clips 3
+
+# Disable camera moves for a steady frame
+python app.py --cli --input stream.mp4 --camera off --clips 3
+
 # Optional local LLM reranking
 ollama serve
 ollama pull llama3.2
@@ -321,6 +331,7 @@ score breakdown, transcript snippet, and the manifest location.
 | `--language CODE` | Force a language, e.g. `en`, `hi`, `es`; omit to auto-detect | auto |
 | `--crop {face,center}` | Reframing strategy | `face` |
 | `--layout {full,split,template}` | Full-frame, split, or styled viral template | `full` |
+| `--camera {auto,off}` | Auto punch-ins/push-ins from beats, or a steady frame | `auto` |
 | `--facecam-crop X,Y,W,H` | Manual streamer webcam crop for split/template, normalized 0–1 | auto-detect |
 | `--headline TEXT` | Template headline at seam | auto |
 | `--quote TEXT` | Template big quote | auto |
@@ -358,7 +369,8 @@ output_clips/
 - **MP4**: H.264/AAC, 1080×1920, 30 fps, fast-start enabled for social uploads.
 - **ASS**: editable captions, useful for revisions or other editors.
 - **JSON**: source metadata, settings, Whisper backend/language, sentence units,
-  per-clip scores and breakdowns, face-tracking status, and warnings.
+  per-clip scores and breakdowns (including the payoff position), face-tracking
+  status, the planned camera `shots`, and warnings.
 
 All clips are non-overlapping and start/end on sentence or clause boundaries,
 with a small amount of padding so speech is not clipped.
@@ -374,6 +386,7 @@ transparent 0–100 score built from:
 |---|---|
 | **Hook** | Questions, direct address, numbers, curiosity/emotion words in the opening |
 | **Audio energy** | Mean and peak RMS energy from a 50 ms envelope, normalized to the source |
+| **Payoff** | Whether the loudest beat lands after the opening and before the clip ends |
 | **Keywords** | Density of high-value/emotion vocabulary |
 | **Pace** | Words per minute near an engaging short-form range |
 | **Clarity** | Penalizes filler-word density |
@@ -388,6 +401,35 @@ warns you rather than silently reusing footage.
 Optional Ollama reranking sends only the shortlisted transcript text to a
 **local** model and blends its score 65/35 with the deterministic score. If
 Ollama is unavailable the app logs a warning and continues with heuristics.
+
+The **payoff** signal measures where the loudest moment falls inside a candidate.
+Clips that open with a hook and then build to a peak score higher than clips that
+peak in the first second or trail off. Combined with the existing energy and hook
+weights, this keeps selected windows centred on the moment that made the source
+worth clipping.
+
+---
+
+## Camera moves and shot planning
+
+The default `--camera auto` reflects what performs in gaming and lifestyle
+Shorts: a tight opening, a push-in on each strong beat, and a wide release
+before the next beat. For every rendered clip the app:
+
+1. Samples visual motion at 4 fps (cuts, whips, fast gameplay raise it).
+2. Finds loudness peaks and hook/emotion words in the transcript.
+3. Cuts the clip into 2.2–4 s camera beats, snapping boundaries to nearby
+   motion/audio/word peaks.
+4. Assigns each beat a zoom target: a tight hook push-in, alternating push-ins
+   and releases on high-energy beats, and a settle back to 1.0× so the ending
+   loops cleanly. Split/template layouts use the same plan with a smaller
+   amplitude so the bands stay readable.
+5. Renders the moves with FFmpeg `zoompan` over a 1.5× upscale for smooth,
+   jitter-free punch-ins.
+
+Use `--camera off` to keep a steady frame. The chosen beats and zoom values are
+written to the manifest under each clip's `shots` array, so you can see exactly
+what the planner did.
 
 ---
 

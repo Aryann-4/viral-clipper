@@ -75,10 +75,15 @@ LOG = logging.getLogger("viral-clipper")
 SUPPORTED_DURATIONS = (30, 45, 60)
 SUPPORTED_MODELS = ("base", "small")
 SUPPORTED_LAYOUTS = ("full", "split", "template")
+SUPPORTED_CAMERA_MODES = ("auto", "off")
 MAX_CLIP_COUNT = 5
 TARGET_WIDTH = 1080
 TARGET_HEIGHT = 1920
 OUTPUT_FPS = 30
+# Camera moves are rendered by upscaling before zoompan so punch-ins keep
+# native sharpness and do not show integer-rounding jitter.
+CAMERA_UPSCALE = 1.5
+CAMERA_MAX_ZOOM = 1.30
 # Split layout: the streamer webcam fills the top band and the gameplay frame
 # fills the bottom band, mirroring the reference Short's ~48/52 stack.
 SPLIT_TOP_HEIGHT = 920
@@ -188,6 +193,63 @@ class AudioEnergy:
             "peak_db": peak_db,
         }
 
+    def payoff_profile(self, start: float, end: float) -> dict[str, float]:
+        """Describe where the loudest payoff lands inside a clip.
+
+        Viral clips usually open on a hook and resolve into a peak. A clip whose
+        loudest moment sits in the middle or final third keeps viewers through
+        the payoff, so that position is worth rewarding.
+        """
+        if self.db.size == 0 or end <= start:
+            return {"payoff": 0.0, "peak_position": 0.0, "dynamics": 0.0}
+        i0 = max(0, int(math.floor(start / self.hop_seconds)))
+        i1 = min(self.db.size, max(i0 + 1, int(math.ceil(end / self.hop_seconds))))
+        segment = self.db[i0:i1]
+        if segment.size < 2:
+            return {"payoff": 0.0, "peak_position": 0.0, "dynamics": 0.0}
+        peak_index = int(np.argmax(segment))
+        position = peak_index / max(1, segment.size - 1)
+        span = max(4.0, self.p90 - self.p10)
+        dynamics = float(np.clip((float(np.std(segment)) / span) * 2.5, 0.0, 1.0))
+        # Best: payoff after the opening hook (>=20%) and before the last 8%.
+        if position < 0.20:
+            payoff = 0.55 + position * 2.0
+        elif position > 0.92:
+            payoff = 0.75
+        else:
+            payoff = 1.0
+        payoff = float(np.clip(payoff + 0.15 * dynamics, 0.0, 1.0))
+        return {
+            "payoff": payoff,
+            "peak_position": round(position, 4),
+            "dynamics": round(dynamics, 4),
+        }
+
+    def peak_times(
+        self, start: float, end: float, *, min_prominence: float = 0.12
+    ) -> list[float]:
+        """Return strong local loudness peaks (used to snap camera beats)."""
+        if self.db.size == 0 or end <= start:
+            return []
+        i0 = max(1, int(math.floor(start / self.hop_seconds)))
+        i1 = min(self.db.size - 1, int(math.ceil(end / self.hop_seconds)))
+        if i1 <= i0:
+            return []
+        span = max(4.0, self.p90 - self.p10)
+        peak_times: list[float] = []
+        previous = -10.0
+        for i in range(i0, i1):
+            value = float(self.db[i])
+            if value <= self.p90:
+                continue
+            if value >= float(self.db[i - 1]) and value >= float(self.db[i + 1]):
+                normalized = float(np.clip((value - self.p50) / span, 0.0, 1.0))
+                time = i * self.hop_seconds
+                if normalized >= min_prominence and time - previous >= 0.6:
+                    peak_times.append(round(time, 3))
+                    previous = time
+        return peak_times
+
 
 @dataclass
 class MediaInfo:
@@ -244,6 +306,9 @@ class ClipSettings:
     quote: str | None = None
     brand_image: Path | None = None
     brand_width: float = TEMPLATE_BRAND_WIDTH
+    # "auto" adds editorial punch-ins/push-ins planned from audio energy and
+    # visual motion; "off" keeps a steady frame.
+    camera: str = "auto"
     burn_captions: bool = True
     device_preference: str = "auto"
     compute_type: str = "auto"
@@ -268,6 +333,7 @@ class ClipResult:
     llm_reason: str
     face_tracked: bool
     layout: str = "full"
+    shots: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -305,6 +371,7 @@ class JobResult:
                     "score_breakdown": {k: round(v, 3) for k, v in c.breakdown.items()},
                     "face_tracked": c.face_tracked,
                     "layout": c.layout,
+                    "shots": c.shots,
                     "reason": c.llm_reason,
                     "transcript": c.text,
                 }
@@ -1339,6 +1406,7 @@ def score_candidate(
     pace_score = _clip01(1.0 - abs(wpm - 165.0) / 130.0)
     clarity_score = _clip01(1.0 - (filler_hits / word_count) * 10.0)
     audio_stats = audio.score_interval(candidate.start, candidate.end)
+    payoff_stats = audio.payoff_profile(candidate.start, candidate.end)
     energy_score = audio_stats["energy"]
     completeness_score = 1.0 if TERMINAL_RE.search(text.rstrip()) else 0.78
     length_score = _clip01(1.0 - abs(duration - target_duration) / max(8.0, target_duration * 0.30))
@@ -1356,11 +1424,13 @@ def score_candidate(
         + 0.08 * length_score
         + opening_bonus
         + 0.03 * min(1.0, direct_address / 8.0)
+        + 0.03 * payoff_stats["payoff"]
     )
     candidate.score = float(np.clip(composite * 100.0, 0.0, 100.0))
     candidate.breakdown = {
         "hook": round(hook_score, 4),
         "energy": round(energy_score, 4),
+        "payoff": round(payoff_stats["payoff"], 4),
         "keywords": round(keyword_score, 4),
         "pace": round(pace_score, 4),
         "clarity": round(clarity_score, 4),
@@ -1369,6 +1439,8 @@ def score_candidate(
         "wpm": round(wpm, 1),
         "mean_db": round(audio_stats["mean_db"], 1),
         "peak_db": round(audio_stats["peak_db"], 1),
+        "peak_position": payoff_stats["peak_position"],
+        "dynamics": payoff_stats["dynamics"],
     }
     bits = []
     if first_sentence_question:
@@ -1567,7 +1639,9 @@ def _effective_face_sample_fps(requested_fps: float, duration: float) -> float:
     return max(0.5, sample_fps)
 
 
-def _tracking_expression(center_fractions: np.ndarray, sample_fps: float) -> str:
+def _tracking_expression(
+    center_fractions: np.ndarray, sample_fps: float, variable: str = "t"
+) -> str:
     """Build a piecewise-linear FFmpeg expression for a smoothed face path."""
     values = np.asarray(center_fractions, dtype=float)
     if values.size == 0:
@@ -1593,7 +1667,7 @@ def _tracking_expression(center_fractions: np.ndarray, sample_fps: float) -> str
         v1 = float(values[i + 1])
         slope = (v1 - v0) * sample_fps
         expression = (
-            f"if(lt(t,{t1:.3f}),{v0:.6f}+({slope:.6f})*(t-{t0:.3f}),{expression})"
+            f"if(lt({variable},{t1:.3f}),{v0:.6f}+({slope:.6f})*({variable}-{t0:.3f}),{expression})"
         )
     return expression
 
@@ -1949,6 +2023,281 @@ def detect_facecam_crop(
         box_x, box_y, box_w, box_h,
     )
     return (box_x, box_y, float(box_w), float(box_h))
+
+
+# ---------------------------------------------------------------------------
+# Camera / shot planning
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CameraShot:
+    """One editorial camera beat inside a clip."""
+
+    start: float
+    end: float
+    zoom_start: float
+    zoom_end: float
+    label: str = ""
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start": round(self.start, 3),
+            "end": round(self.end, 3),
+            "zoom_start": round(self.zoom_start, 3),
+            "zoom_end": round(self.zoom_end, 3),
+            "label": self.label,
+        }
+
+
+@dataclass
+class ShotPlan:
+    shots: list[CameraShot]
+    activity: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "activity": round(self.activity, 3),
+            "shots": [shot.to_dict() for shot in self.shots],
+        }
+
+
+def analyze_shot_activity(
+    media: MediaInfo,
+    start: float,
+    duration: float,
+    ffmpeg: str,
+    *,
+    sample_fps: float = 4.0,
+) -> np.ndarray | None:
+    """Measure frame-to-frame visual change for the clip.
+
+    Cuts, camera whips, and fast gameplay all raise this signal. It is sampled
+    at a tiny resolution so a full clip costs a fraction of a second.
+    """
+    if duration <= 1.0:
+        return None
+    cmd = _ffmpeg_base(ffmpeg) + _header_option(media.http_headers) + [
+        "-ss", f"{max(0.0, start):.3f}",
+        "-i", str(media.path),
+        "-t", f"{duration:.3f}",
+        "-an",
+        "-vf", f"fps={sample_fps},scale=320:180,format=gray",
+        "-f", "rawvideo",
+        "-pix_fmt", "gray",
+        "-",
+    ]
+    try:
+        result = subprocess.run(
+            [str(part) for part in cmd],
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        LOG.info("Shot activity sampling skipped: %s", exc)
+        return None
+    if result.returncode != 0 or not result.stdout:
+        LOG.info("Shot activity sampling produced no frames.")
+        return None
+    frame_size = 320 * 180
+    usable = (len(result.stdout) // frame_size) * frame_size
+    if usable < frame_size * 2:
+        return None
+    frames = np.frombuffer(result.stdout[:usable], dtype=np.uint8).reshape(-1, 180, 320)
+    diffs = np.abs(
+        frames[1:].astype(np.int16) - frames[:-1].astype(np.int16)
+    ).mean(axis=(1, 2))
+    reference = float(np.percentile(diffs, 90)) if diffs.size else 0.0
+    if reference < 0.5:
+        return np.zeros_like(diffs, dtype=np.float64)
+    return np.clip(diffs / reference, 0.0, 1.0).astype(np.float64)
+
+
+def _motion_peaks(motion: np.ndarray, motion_fps: float) -> list[float]:
+    """Return times of local visual-activity peaks."""
+    if motion.size < 3:
+        return []
+    threshold = float(np.percentile(motion, 72))
+    peaks: list[float] = []
+    previous = -10.0
+    for i in range(1, motion.size - 1):
+        value = float(motion[i])
+        if value < threshold:
+            continue
+        if value >= float(motion[i - 1]) and value >= float(motion[i + 1]):
+            time = i / max(motion_fps, 0.001)
+            if time - previous >= 0.6:
+                peaks.append(time)
+                previous = time
+    return peaks
+
+
+def build_shot_plan(
+    duration: float,
+    *,
+    motion: np.ndarray | None = None,
+    motion_fps: float = 4.0,
+    audio: AudioEnergy | None = None,
+    audio_start: float = 0.0,
+    highlight_times: Sequence[float] = (),
+    layout: str = "full",
+) -> ShotPlan:
+    """Plan punch-ins and camera holds across a clip.
+
+    The rhythm follows what performs in gaming/lifestyle Shorts: a tight
+    opening, a push-in on each strong beat, and a wide release before the next
+    beat. Zoom stays continuous inside a beat, so moves read as camera work
+    rather than a stutter.
+    """
+    if duration <= 1.2:
+        return ShotPlan([CameraShot(0.0, duration, 1.0, 1.0, "hold")])
+    amplitude = {"full": 1.0, "template": 0.62, "split": 0.55}.get(layout, 1.0)
+
+    if duration < 20.0:
+        target_length = 2.6
+    elif duration <= 40.0:
+        target_length = 3.4
+    else:
+        target_length = 3.8
+    count = int(round(duration / target_length))
+    count = max(2, min(12, count))
+
+    boundaries = [duration * i / count for i in range(count + 1)]
+    snap_points: list[float] = []
+    if motion is not None:
+        snap_points.extend(_motion_peaks(motion, motion_fps))
+    if audio is not None:
+        snap_points.extend(
+            time - audio_start
+            for time in audio.peak_times(audio_start, audio_start + duration)
+        )
+    snap_points.extend(time - audio_start for time in highlight_times)
+    snap_points = sorted(
+        point for point in snap_points if 0.8 < point < duration - 0.8
+    )
+
+    # Snap each interior boundary to a nearby beat without collapsing beats.
+    min_shot = 1.6
+    for index in range(1, len(boundaries) - 1):
+        current = boundaries[index]
+        lower = boundaries[index - 1] + min_shot
+        upper = boundaries[index + 1] - min_shot
+        if lower >= upper:
+            continue
+        nearby = [p for p in snap_points if lower <= p <= upper]
+        if nearby:
+            boundaries[index] = min(nearby, key=lambda p: abs(p - current))
+
+    segments: list[tuple[float, float, float]] = []
+    for index in range(count):
+        start, end = boundaries[index], boundaries[index + 1]
+        if end - start < 0.4:
+            continue
+        motion_score = 0.4
+        if motion is not None and motion.size:
+            i0 = max(0, int(start * motion_fps))
+            i1 = min(motion.size, max(i0 + 1, int(end * motion_fps)))
+            if i1 > i0:
+                motion_score = float(np.mean(motion[i0:i1]))
+        audio_score = 0.4
+        if audio is not None:
+            stats = audio.score_interval(audio_start + start, audio_start + end)
+            audio_score = float(stats["energy"])
+        keyword_hit = any(
+            start - 0.15 <= time - audio_start <= end + 0.15
+            for time in highlight_times
+        )
+        if motion is not None:
+            score = 0.58 * motion_score + 0.34 * audio_score + (0.08 if keyword_hit else 0.0)
+        else:
+            score = 0.72 * audio_score + (0.28 if keyword_hit else 0.0)
+        segments.append((start, end, float(np.clip(score, 0.0, 1.0))))
+
+    shots: list[CameraShot] = []
+    for index, (start, end, score) in enumerate(segments):
+        high = min(
+            CAMERA_MAX_ZOOM,
+            1.0 + (0.06 + 0.24 * score) * amplitude,
+        )
+        low = 1.0 + 0.02 * amplitude
+        if index == 0:
+            zoom_start = 1.0 + 0.04 * amplitude
+            zoom_end = max(high, 1.0 + 0.12 * amplitude)
+            label = "hook push-in"
+        elif index == len(segments) - 1:
+            zoom_start = low
+            zoom_end = 1.0
+            label = "settle for loop"
+        elif index % 2 == 1:
+            zoom_start = high
+            zoom_end = low
+            label = "punch" if score >= 0.55 else "release"
+        else:
+            zoom_start = low
+            zoom_end = high
+            label = "push-in" if score >= 0.4 else "wide hold"
+        shots.append(
+            CameraShot(
+                start=round(start, 3),
+                end=round(end, 3),
+                zoom_start=round(zoom_start, 4),
+                zoom_end=round(zoom_end, 4),
+                label=label,
+            )
+        )
+    if not shots:
+        shots = [CameraShot(0.0, duration, 1.0, 1.02, "hold")]
+    activity = float(
+        np.mean([score for _, _, score in segments])
+    ) if segments else 0.0
+    return ShotPlan(shots=shots, activity=activity)
+
+
+def zoom_expression(plan: ShotPlan | None) -> str:
+    """Build a piecewise-linear zoompan ``z`` expression from a shot plan."""
+    if plan is None or not plan.shots:
+        return "1.0"
+    expression = f"{plan.shots[-1].zoom_end:.5f}"
+    for shot in reversed(plan.shots):
+        duration = max(0.05, shot.duration)
+        expression = (
+            f"if(lt(time,{shot.end:.3f}),"
+            f"{shot.zoom_start:.5f}+({shot.zoom_end - shot.zoom_start:.5f})"
+            f"*(time-{shot.start:.3f})/{duration:.3f},"
+            f"{expression})"
+        )
+    return expression
+
+
+def _camera_zoom_filter(
+    plan: ShotPlan,
+    width: int,
+    height: int,
+    *,
+    label_in: str,
+    label_out: str,
+) -> str:
+    """Render a pre-framed stream through a planned zoompan.
+
+    ``label_in`` must already have the output aspect ratio; the filter upscales
+    it before zooming so the punch-in keeps fine detail and avoids jitter.
+    """
+    up_w = int(round(width * CAMERA_UPSCALE))
+    up_h = int(round(height * CAMERA_UPSCALE))
+    up_w += up_w % 2
+    up_h += up_h % 2
+    return (
+        f"[{label_in}]scale={up_w}:{up_h},setsar=1,fps={OUTPUT_FPS},"
+        f"zoompan=z='{zoom_expression(plan)}':"
+        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        f"d=1:s={width}x{height}:fps={OUTPUT_FPS},"
+        f"format=yuv420p[{label_out}]"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2322,7 +2671,10 @@ def _write_filter_script(
     facecam_pixels: tuple[int, int, int, int] | None = None,
     brand_input: int | None = None,
     brand_width: float = TEMPLATE_BRAND_WIDTH,
+    shot_plan: ShotPlan | None = None,
 ) -> Path:
+    graph: list[str] = []
+    has_camera = shot_plan is not None and bool(shot_plan.shots)
     if layout in ("split", "template"):
         if facecam_pixels is None:
             raise ClipperError("Split/template layout requires a streamer webcam crop.")
@@ -2331,40 +2683,73 @@ def _write_filter_script(
             TEMPLATE_TOP_HEIGHT if layout == "template" else SPLIT_TOP_HEIGHT
         )
         bottom_height = TARGET_HEIGHT - top_height
-        filters = (
-            "[0:v]split=2[top][bot];"
+        graph.append("[0:v]split=2[top][bot]")
+        graph.append(
             f"[top]crop=w={w}:h={h}:x={x}:y={y},"
             f"scale={TARGET_WIDTH}:{top_height}:force_original_aspect_ratio=increase,"
-            f"crop={TARGET_WIDTH}:{top_height},setsar=1[topv];"
+            f"crop={TARGET_WIDTH}:{top_height},setsar=1[topframe]"
+        )
+        graph.append(
             "[bot]"
             f"scale={TARGET_WIDTH}:{bottom_height}:force_original_aspect_ratio=increase,"
-            f"crop={TARGET_WIDTH}:{bottom_height},setsar=1[botv];"
-            f"[topv][botv]vstack=inputs=2,fps={OUTPUT_FPS},format=yuv420p"
+            f"crop={TARGET_WIDTH}:{bottom_height},setsar=1[botframe]"
         )
+        if has_camera:
+            graph.append(
+                _camera_zoom_filter(
+                    shot_plan, TARGET_WIDTH, top_height,
+                    label_in="topframe", label_out="topv",
+                )
+            )
+            graph.append(
+                _camera_zoom_filter(
+                    shot_plan, TARGET_WIDTH, bottom_height,
+                    label_in="botframe", label_out="botv",
+                )
+            )
+            graph.append(
+                "[topv][botv]vstack=inputs=2,format=yuv420p[v]"
+            )
+        else:
+            graph.append(
+                "[topframe][botframe]vstack=inputs=2,"
+                f"fps={OUTPUT_FPS},format=yuv420p[v]"
+            )
     else:
-        filters = (
+        graph.append(
             "[0:v]"
             "scale=1080:1920:force_original_aspect_ratio=increase,"
             "setsar=1,"
-            f"crop=w=1080:h=1920:x='{x_expression}':y='(ih-1920)/2',"
-            "fps=30,"
-            "format=yuv420p"
+            f"crop=w=1080:h=1920:x='{x_expression}':y='(ih-1920)/2'"
+            "[base]"
         )
+        if has_camera:
+            graph.append(
+                _camera_zoom_filter(
+                    shot_plan, TARGET_WIDTH, TARGET_HEIGHT,
+                    label_in="base", label_out="v",
+                )
+            )
+        else:
+            graph.append(f"[base]fps={OUTPUT_FPS},format=yuv420p[v]")
+
+    video_label = "v"
     if caption_file is not None:
         # caption_file is a relative filename inside the per-clip workdir, so
         # no path escaping is needed inside the filtergraph.
-        filters += f",ass=filename='{caption_file.name}'"
+        graph.append(f"[v]ass=filename='{caption_file.name}'[vcap]")
+        video_label = "vcap"
     if brand_input is None:
-        filters += "[v]\n"
+        graph.append(f"[{video_label}]null[vout]")
     else:
         brand_px = max(32, int(round(TARGET_WIDTH * brand_width)))
-        filters += (
-            "[v];"
-            f"[{brand_input}:v]scale={brand_px}:-2[brand];"
-            "[v][brand]overlay=W-w:H-h[vout]\n"
+        graph.append(f"[{brand_input}:v]scale={brand_px}:-2[brand]")
+        graph.append(
+            f"[{video_label}][brand]overlay=W-w:H-h[vout]"
         )
+
     script_path = workdir / "filters.txt"
-    script_path.write_text(filters, encoding="utf-8")
+    script_path.write_text(";\n".join(graph) + "\n", encoding="utf-8")
     return script_path
 
 
@@ -2383,6 +2768,7 @@ def _render_once(
     facecam_pixels: tuple[int, int, int, int] | None = None,
     brand_image: Path | None = None,
     brand_width: float = TEMPLATE_BRAND_WIDTH,
+    shot_plan: ShotPlan | None = None,
 ) -> None:
     has_separate_audio = bool(
         media.audio_url and str(media.audio_url) != str(media.path)
@@ -2393,6 +2779,7 @@ def _render_once(
         layout=layout, facecam_pixels=facecam_pixels,
         brand_input=brand_input,
         brand_width=brand_width,
+        shot_plan=shot_plan,
     )
     fade_start = max(0.0, duration - 0.10)
     audio_filter = (
@@ -2414,7 +2801,7 @@ def _render_once(
         audio_input = 1
     if brand_image is not None:
         inputs += ["-i", str(brand_image)]
-    video_map = "[vout]" if brand_image is not None else "[v]"
+    video_map = "[vout]"
     cmd = _ffmpeg_base(ffmpeg) + inputs + [
         "-t", f"{duration:.3f}",
         "-filter_complex_script", str(filter_script),
@@ -2474,6 +2861,7 @@ def render_clip(
     ffmpeg: str,
     ffprobe: str,
     warnings: list[str],
+    audio: AudioEnergy | None = None,
     progress: Callable[[float, str], None] | None = None,
 ) -> ClipResult:
     """Render one selected highlight with captions and smart reframing."""
@@ -2564,46 +2952,87 @@ def render_clip(
     )
     x_expression = crop_expression(face_path, effective_face_fps)
 
+    shot_plan: ShotPlan | None = None
+    if settings.camera == "auto" and duration > 1.2:
+        highlight_times = [
+            word.start
+            for word in words
+            if word.end > clip_start
+            and word.start < clip_start + duration
+            and re.sub(r"[^A-Za-z0-9']+", "", word.text).lower()
+            in (HOOK_WORDS | EMOTION_WORDS | {"shoot", "kill", "win", "lose", "clutch"})
+        ]
+        motion = analyze_shot_activity(media, clip_start, duration, ffmpeg)
+        shot_plan = build_shot_plan(
+            duration,
+            motion=motion,
+            motion_fps=4.0,
+            audio=audio,
+            audio_start=clip_start,
+            highlight_times=highlight_times,
+            layout=layout,
+        )
+        LOG.info(
+            "Clip %s shot plan (%s): %s",
+            clip_rank, layout,
+            ", ".join(
+                f"{shot.label} {shot.start:.1f}-{shot.end:.1f}s "
+                f"z{shot.zoom_start:.2f}->{shot.zoom_end:.2f}"
+                for shot in shot_plan.shots
+            ),
+        )
+
     if progress:
         progress(0.76 + 0.20 * (clip_rank - 1) / max(1, settings.clip_count),
                  f"Rendering clip {clip_rank}/{settings.clip_count}…")
-    try:
-        _render_once(
-            media, Candidate(start=clip_start, end=clip_end, text=candidate.text,
-                             word_count=candidate.word_count,
-                             sentence_start=candidate.sentence_start,
-                             sentence_end=candidate.sentence_end),
-            output_path, workdir, ffmpeg, ffprobe, caption_work_file, x_expression,
-            duration, layout=layout, facecam_pixels=facecam_pixels,
-            brand_image=brand_image, brand_width=settings.brand_width,
-        )
-        actual_face_tracking = face_path is not None
-    except ClipperError as first_error:
-        if face_path is None:
-            raise
-        # Dynamic crop expressions are the least portable part of the pipeline.
-        # Fail gracefully to a centered reframe rather than losing the clip.
-        warning = (
-            f"Face-tracking crop failed for clip {clip_rank}; used a center crop. "
-            f"Details: {first_error}"
-        )
-        LOG.warning(warning)
-        warnings.append(warning)
+
+    render_candidate = Candidate(
+        start=clip_start, end=clip_end, text=candidate.text,
+        word_count=candidate.word_count,
+        sentence_start=candidate.sentence_start,
+        sentence_end=candidate.sentence_end,
+    )
+    attempts: list[tuple[str, ShotPlan | None, str]] = []
+    if shot_plan is not None:
+        attempts.append((x_expression, shot_plan, "camera"))
+    if face_path is not None:
+        attempts.append((x_expression, None, "face-tracking"))
+    attempts.append(("max(0,(in_w-1080)/2)", None, "center"))
+
+    actual_face_tracking = False
+    applied_shots: list[dict[str, Any]] = []
+    last_error: ClipperError | None = None
+    for attempt_index, (expr, plan, attempt_label) in enumerate(attempts):
         try:
-            output_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        _render_once(
-            media, Candidate(start=clip_start, end=clip_end, text=candidate.text,
-                             word_count=candidate.word_count,
-                             sentence_start=candidate.sentence_start,
-                             sentence_end=candidate.sentence_end),
-            output_path, workdir, ffmpeg, ffprobe, caption_work_file,
-            "max(0,(in_w-1080)/2)", duration,
-            layout=layout, facecam_pixels=facecam_pixels,
-            brand_image=brand_image, brand_width=settings.brand_width,
-        )
-        actual_face_tracking = False
+            _render_once(
+                media, render_candidate, output_path, workdir, ffmpeg, ffprobe,
+                caption_work_file, expr, duration,
+                layout=layout, facecam_pixels=facecam_pixels,
+                brand_image=brand_image, brand_width=settings.brand_width,
+                shot_plan=plan,
+            )
+            actual_face_tracking = face_path is not None and attempt_label != "center"
+            if attempt_label == "camera":
+                applied_shots = [shot.to_dict() for shot in shot_plan.shots]
+            last_error = None
+            break
+        except ClipperError as exc:
+            last_error = exc
+            try:
+                output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt_index + 1 >= len(attempts):
+                raise
+            fallback = attempts[attempt_index + 1][2]
+            warning = (
+                f"The {attempt_label} render failed for clip {clip_rank}; "
+                f"retrying with {fallback} framing. Details: {exc}"
+            )
+            LOG.warning(warning)
+            warnings.append(warning)
+    if last_error is not None:
+        raise last_error
 
     if caption_output and caption_work_file:
         try:
@@ -2629,6 +3058,7 @@ def render_clip(
         llm_reason=candidate.llm_reason,
         face_tracked=actual_face_tracking,
         layout=layout,
+        shots=applied_shots,
     )
 
 
@@ -2675,6 +3105,8 @@ def create_clips(
         raise ClipperError(f"Model must be one of {SUPPORTED_MODELS}.")
     if settings.layout not in SUPPORTED_LAYOUTS:
         raise ClipperError(f"Layout must be one of {SUPPORTED_LAYOUTS}.")
+    if settings.camera not in SUPPORTED_CAMERA_MODES:
+        raise ClipperError(f"Camera mode must be one of {SUPPORTED_CAMERA_MODES}.")
     try:
         settings.facecam_crop = parse_facecam_crop(settings.facecam_crop)
     except ValueError as exc:
@@ -2825,6 +3257,7 @@ def create_clips(
                     ffmpeg=ffmpeg,
                     ffprobe=ffprobe,
                     warnings=warnings,
+                    audio=audio_energy,
                     progress=progress,
                 )
                 clips.append(clip)
@@ -2856,6 +3289,7 @@ def create_clips(
                         str(settings.brand_image) if settings.brand_image else None
                     ),
                     "brand_width": round(settings.brand_width, 3),
+                    "camera": settings.camera,
                     "burn_captions": settings.burn_captions,
                     "compute_type": settings.compute_type,
                     "ollama_model": settings.ollama_model,
@@ -2882,6 +3316,7 @@ def create_clips(
                         "score_breakdown": clip.breakdown,
                         "face_tracked": clip.face_tracked,
                         "layout": clip.layout,
+                        "shots": clip.shots,
                         "llm_reason": clip.llm_reason,
                         "transcript": clip.text,
                     }
@@ -2972,6 +3407,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "full = one full-frame vertical crop; split = streamer webcam on "
             "top with the gameplay frame below; template = styled viral layout "
             "with headline, big quote, live subtitle, and optional branding."
+        ),
+    )
+    parser.add_argument(
+        "--camera", choices=SUPPORTED_CAMERA_MODES, default="auto",
+        help=(
+            "auto = plan punch-ins/push-ins from audio energy and visual motion; "
+            "off = keep a steady frame."
         ),
     )
     parser.add_argument(
@@ -3068,6 +3510,7 @@ def run_cli(args: argparse.Namespace) -> int:
         quote=args.quote,
         brand_image=args.brand_image,
         brand_width=args.brand_width,
+        camera=args.camera,
         burn_captions=not args.no_captions,
         device_preference=args.device,
         compute_type=args.compute_type,
@@ -3248,6 +3691,18 @@ def launch_ui(args: argparse.Namespace) -> int:
                     ),
                     lines=1,
                 )
+                camera = gr.Radio(
+                    choices=[
+                        ("Auto: punch-ins on beats", "auto"),
+                        ("Off: steady frame", "off"),
+                    ],
+                    value="auto",
+                    label="Camera moves",
+                    info=(
+                        "Plans a tight hook, push-ins on loud/action beats, and a "
+                        "wide release for a loopable ending."
+                    ),
+                )
                 with gr.Accordion("Advanced settings", open=False):
                     model_size = gr.Dropdown(
                         choices=list(SUPPORTED_MODELS), value="base",
@@ -3356,6 +3811,7 @@ def launch_ui(args: argparse.Namespace) -> int:
             reframing: str,
             clip_layout: str,
             webcam_crop_text: str,
+            camera_mode: str,
             headline_text: str,
             quote_text: str,
             brand_file: Any,
@@ -3395,6 +3851,7 @@ def launch_ui(args: argparse.Namespace) -> int:
                 crop_mode=reframing,
                 layout=clip_layout or "full",
                 facecam_crop=webcam_crop,
+                camera=camera_mode or "auto",
                 headline=(headline_text or "").strip() or None,
                 quote=(quote_text or "").strip() or None,
                 brand_image=(
@@ -3474,7 +3931,7 @@ def launch_ui(args: argparse.Namespace) -> int:
             fn=handle_run,
             inputs=[
                 upload, local_path, youtube_url, duration, clip_count, model_size,
-                language, crop_mode, layout, facecam_crop, headline, quote,
+                language, crop_mode, layout, facecam_crop, camera, headline, quote,
                 brand_image, brand_width, burn_captions, device,
                 use_ollama, ollama_model,
             ],

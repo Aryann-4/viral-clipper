@@ -168,5 +168,79 @@ class SplitCaptionTests(unittest.TestCase):
             self.assertIn(",2,70,70,330,1", text)
 
 
+class CameraPlanTests(unittest.TestCase):
+    def _audio(self, duration: float, peaks=(3.0, 8.0, 14.0)) -> app.AudioEnergy:
+        import numpy as np
+
+        db = np.full(int(duration / 0.05), -40.0)
+        for time in peaks:
+            index = int(time / 0.05)
+            db[max(0, index - 4) : index + 5] = -12.0
+        return app.AudioEnergy(
+            db=db, hop_seconds=0.05, p10=-60.0, p50=-42.0, p90=-20.0
+        )
+
+    def test_shot_plan_builds_hook_push_and_loop_release(self):
+        import numpy as np
+
+        motion = np.abs(np.sin(np.linspace(0, 20, 4 * 24))).astype(float)
+        plan = app.build_shot_plan(
+            24.0,
+            motion=motion,
+            motion_fps=4.0,
+            audio=self._audio(24.0),
+            layout="full",
+        )
+        self.assertGreaterEqual(len(plan.shots), 2)
+        self.assertEqual(plan.shots[0].label, "hook push-in")
+        self.assertEqual(plan.shots[-1].zoom_end, 1.0)
+        for shot in plan.shots:
+            self.assertGreaterEqual(shot.zoom_start, 1.0)
+            self.assertLessEqual(shot.zoom_end, app.CAMERA_MAX_ZOOM + 1e-6)
+            self.assertLess(shot.start, shot.end)
+        self.assertAlmostEqual(plan.shots[0].end, plan.shots[1].start)
+
+    def test_zoom_expression_is_time_based_and_bounded(self):
+        plan = app.build_shot_plan(12.0, layout="template")
+        expression = app.zoom_expression(plan)
+        self.assertIn("if(lt(time,", expression)
+        self.assertTrue(expression.startswith("if("))
+
+    def test_camera_filter_uses_zoompan_and_keeps_bands(self):
+        plan = app.build_shot_plan(20.0, layout="template")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = app._write_filter_script(
+                Path(tmp), None, "0", layout="template",
+                facecam_pixels=(10, 20, 300, 200), shot_plan=plan,
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("zoompan", text)
+            self.assertIn(f"s={app.TARGET_WIDTH}x{app.TEMPLATE_TOP_HEIGHT}", text)
+            self.assertIn("vstack=inputs=2", text)
+            self.assertIn("[vout]", text)
+
+    def test_camera_off_keeps_steady_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = app._write_filter_script(
+                Path(tmp), None, "0", layout="full",
+            )
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("zoompan", text)
+            self.assertIn("[vout]", text)
+
+    def test_payoff_profile_prefers_midclip_peak(self):
+        audio = self._audio(20.0, peaks=(12.0,))
+        profile = audio.payoff_profile(0.0, 20.0)
+        self.assertGreater(profile["payoff"], 0.6)
+        self.assertAlmostEqual(profile["peak_position"], 0.6, delta=0.05)
+
+    def test_peak_times_finds_loud_beats(self):
+        audio = self._audio(20.0, peaks=(4.0, 11.0))
+        peaks = audio.peak_times(0.0, 20.0)
+        self.assertTrue(any(abs(peak - 4.0) < 0.4 for peak in peaks))
+        self.assertTrue(any(abs(peak - 11.0) < 0.4 for peak in peaks))
+
+
+
 if __name__ == "__main__":
     unittest.main()
