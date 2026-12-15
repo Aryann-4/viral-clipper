@@ -115,11 +115,25 @@ shareable review link; only `"public"` makes an upload live immediately.
 
 ### 1. Install the optional upload dependencies
 
-Rendering and metadata work without these; only draft uploads need them:
+Rendering and metadata work without these; only draft uploads need them.
+Activate the **same virtual environment you use to run the app** first:
 
 ```bash
-pip install -r requirements-automation.txt
+cd viral-clipper
+source .venv/bin/activate          # Windows: .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-automation.txt
 ```
+
+If you use a different environment (for example `~/clipper-venv`), activate that
+one instead, or call its interpreter directly:
+
+```bash
+~/clipper-venv/bin/python -m pip install -r requirements-automation.txt
+~/clipper-venv/bin/python automation.py --check
+```
+
+Do **not** install into Debian/Ubuntu system Python. It is externally managed
+(PEP 668) and will refuse with `error: externally-managed-environment`.
 
 ### 2. Create free YouTube OAuth credentials
 
@@ -721,6 +735,12 @@ source and pass it as normalized `x,y,w,h` coordinates, for example
 `--facecam-crop 0.70,0.55,0.28,0.40`. In the UI, use the **Streamer webcam crop**
 field. Values are fractions of the source width/height, with `0,0` at the
 top-left.
+
+**`error: externally-managed-environment` when installing**
+
+You ran system `pip` instead of the project virtualenv. Activate it first
+(`source .venv/bin/activate`) or use its interpreter directly
+(`.venv/bin/python -m pip install ...`). Do not use `--break-system-packages`.
 
 **YouTube link fails**  
 Update yt-dlp with `pip install -U yt-dlp`. Live streams, playlists, private or
