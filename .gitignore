@@ -15,6 +15,10 @@ venv/
 output_clips/*
 !output_clips/.gitkeep
 
+# Automation runtime data, OAuth secrets, and upload state
+automation/
+automation.json
+
 # OS / editors
 .DS_Store
 Thumbs.db

@@ -1,0 +1,9 @@
+# Optional dependencies for automated YouTube draft uploads.
+# Install these only when you want automation.py to upload Shorts:
+#   pip install -r requirements-automation.txt
+#
+# Rendering, metadata, and local review pages work without them.
+
+google-api-python-client>=2.100,<3
+google-auth-oauthlib>=1.1,<2
+google-auth-httplib2>=0.1.1,<1

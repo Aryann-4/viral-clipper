@@ -49,6 +49,8 @@ When you want every feature, run the script locally:
 - **Automatic camera punch-ins** planned from audio energy and visual motion
 - **YouTube Shorts titles, descriptions, and hashtags** generated locally for
   every clip
+- **Scheduled automation** that renders one Short per source and uploads it as a
+  private YouTube draft for your review
 - **ASS subtitles** with short phrases, bold outlines, and an active-word highlight
 - **NumPy** audio-energy analysis plus a transparent transcript scoring heuristic
 - **Optional Ollama** local LLM reranking (disabled by default)
@@ -93,6 +95,157 @@ Notes:
 - The browser-only GitHub Pages app cannot do this: browsers cannot read
   YouTube streams directly because of CORS. Use the local Python app.
 
+## 🤖 Automated Shorts (scheduled draft uploads)
+
+`automation.py` turns the pipeline into a hands-off batch job:
+
+1. Watches `automation/inbox/` for new videos and `automation/queue.txt` for
+   YouTube URLs or local paths.
+2. Renders **one best Short per source** with your configured layout, camera
+   moves, and captions.
+3. Writes a title, description, tags, and hashtags for each clip.
+4. Uploads the finished MP4 to YouTube as a **private draft** using the official
+   YouTube Data API (free quota, your own OAuth credentials).
+5. Writes `automation/REVIEW.html` and `automation/REVIEW.md` with draft links,
+   YouTube Studio edit links, and copy-ready descriptions.
+
+**It does not publish publicly by default.** You review each draft in YouTube
+Studio and publish it yourself. Set `"privacy_status": "unlisted"` if you want a
+shareable review link; only `"public"` makes an upload live immediately.
+
+### 1. Install the optional upload dependencies
+
+Rendering and metadata work without these; only draft uploads need them:
+
+```bash
+pip install -r requirements-automation.txt
+```
+
+### 2. Create free YouTube OAuth credentials
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create
+   a project.
+2. Enable **YouTube Data API v3** under **APIs & Services → Library**.
+3. Configure the **OAuth consent screen** as *External*, and add your own Google
+   account as a **test user**.
+4. Under **Credentials → Create credentials → OAuth client ID**, choose
+   **Desktop app**, then download the JSON.
+5. Save it as `automation/client_secret.json`.
+
+This is a one-time setup and does not require a paid Google Cloud plan.
+
+> **Testing-mode tokens:** while the OAuth app is in *Testing* status, Google
+> expires refresh tokens after 7 days. If uploads suddenly fail with an auth
+> error, run `python automation.py --auth` again. For a personal channel you can
+> also set the app to *In production* (an unverified app shows a warning, but is
+> fine for your own account).
+
+### 3. Configure the automation
+
+```bash
+cp automation.example.json automation.json
+```
+
+Edit `automation.json`:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `inbox` | Folder scanned for new video files | `automation/inbox` |
+| `queue_file` | One YouTube URL or local path per line; `#` comments allowed | `automation/queue.txt` |
+| `output_dir` | Ready-to-review packages | `automation/ready` |
+| `layout` | `full`, `split`, or `template` | `template` |
+| `fallback_layout` | Used when no streamer webcam is found | `full` |
+| `duration` | Target Short length in seconds | `45` |
+| `camera` | `auto` punch-ins or `off` | `auto` |
+| `youtube.enabled` | Upload drafts automatically | `true` |
+| `youtube.privacy_status` | `private`, `unlisted`, or `public` | `private` |
+| `youtube.category_id` | YouTube category, or `auto` to infer gaming/fitness/food | `auto` |
+| `min_age_seconds` | Ignore files still being copied | `30` |
+| `max_attempts` | Upload retries before manual intervention | `2` |
+
+Paths are resolved relative to `automation.json`.
+
+### 4. Connect your channel once
+
+```bash
+python automation.py --auth
+```
+
+A browser window opens for Google sign-in. The refresh token is saved to
+`automation/token.json` (chmod 600 when possible). Both `automation.json`,
+`automation/`, and the token are git-ignored — never commit them.
+
+### 5. Add source videos and run
+
+```bash
+# Drop your own long-form videos here, or add links to the queue:
+cp ~/Videos/my_stream.mp4 automation/inbox/
+echo "https://www.youtube.com/watch?v=VIDEO_ID" >> automation/queue.txt
+
+python automation.py --check      # validate FFmpeg, config, and OAuth files
+python automation.py --run        # render + upload private drafts
+```
+
+Useful variants:
+
+```bash
+# Render packages without uploading (review them first)
+python automation.py --no-upload --run
+
+# A later --run with youtube.enabled=true uploads already-rendered packages
+python automation.py --run
+
+python automation.py --status     # status of every source
+python automation.py --review     # regenerate REVIEW.md / REVIEW.html
+```
+
+Each source gets one folder under `automation/ready/`:
+
+```
+automation/ready/20261215-083034_my-stream/
+├── ..._clip01_....mp4          # 1080×1920 Short
+├── ..._clip01_....ass          # editable captions
+├── ..._clip01_....youtube.txt  # title, description, hashtags
+├── ..._manifest.json           # scores, shots, transcript, metadata
+└── upload.json                 # upload request/result/verification
+```
+
+Processed sources are fingerprinted in `automation/state.json`, so the scheduled
+job will not render or upload the same file twice. Failed uploads are retried
+without re-rendering; failed renders retry up to `max_attempts`.
+
+### 6. Schedule it
+
+Run a batch every few hours with cron:
+
+```cron
+0 */6 * * * cd /path/to/viral-clipper && .venv/bin/python automation.py --run >> automation/cron.log 2>&1
+```
+
+Or run it daily at 9am:
+
+```cron
+0 9 * * * cd /path/to/viral-clipper && .venv/bin/python automation.py --run >> automation/cron.log 2>&1
+```
+
+Check `automation/REVIEW.html` after each run, watch the private drafts, and
+publish the ones you like.
+
+### Quota and rights limits
+
+- Uploading costs **1,600 quota units** per video. The free default quota is
+  **10,000 units/day**, so expect roughly **6 uploads per day** unless you request
+  a free quota increase in Google Cloud.
+- Process only videos you own or have explicit rights to reuse. Re-uploading
+  other creators' content can lead to copyright claims or channel strikes.
+- The YouTube API has no true “draft” state; an uploaded `private` video is the
+  equivalent. It is visible to you in YouTube Studio and can be deleted before
+  publishing.
+- The automation uses your OAuth token only for uploads and verification. It does
+  not read your channel, change existing videos, or publish anything.
+- `automation/client_secret.json`, `automation/token.json`, rendered packages,
+  and `automation/state.json` are git-ignored. Never share or commit them.
+
 ---
 
 ## Directory structure
@@ -100,8 +253,11 @@ Notes:
 ```
 viral-clipper/
 ├── app.py                      # Complete CLI + Gradio UI + processing pipeline
-├── Viral_Clipper_Demo.ipynb    # Legacy/optional Colab notebook
+├── automation.py               # Scheduled batch: render, metadata, draft uploads
+├── automation.example.json     # Automation config template
 ├── requirements.txt            # Python dependencies (all free/open source)
+├── requirements-automation.txt # Optional YouTube upload dependencies
+├── Viral_Clipper_Demo.ipynb    # Legacy/optional Colab notebook
 ├── README.md
 ├── .gitignore
 ├── tests/                      # Offline regression tests
@@ -120,6 +276,10 @@ At runtime the following local cache/output locations are also used:
 ```
 ~/.cache/viral-clipper/whisper/   # faster-whisper model cache
 output_clips/                     # clips, captions, metadata and manifest
+automation/inbox/                 # drop source videos here
+automation/ready/                 # Short packages + upload.json
+automation/REVIEW.html            # draft review page
+automation/state.json             # processed-source tracking
 ```
 
 ## Tests
@@ -130,7 +290,8 @@ python -m unittest discover -s tests
 
 The tests are offline: they cover split/template crops, stable webcam
 detection, camera shot planning, payoff scoring, YouTube metadata generation,
-and YouTube URL/stream selection without contacting YouTube.
+YouTube URL/stream selection, and the scheduled automation config/state/review
+helpers without contacting YouTube.
 
 ---
 

@@ -1,0 +1,26 @@
+{
+  "inbox": "automation/inbox",
+  "queue_file": "automation/queue.txt",
+  "output_dir": "automation/ready",
+  "state_file": "automation/state.json",
+  "review_file": "automation/REVIEW.md",
+  "layout": "template",
+  "fallback_layout": "full",
+  "duration": 45,
+  "model_size": "base",
+  "language": null,
+  "crop_mode": "face",
+  "camera": "auto",
+  "burn_captions": true,
+  "min_age_seconds": 30,
+  "max_attempts": 2,
+  "facecam_crop": null,
+  "youtube": {
+    "enabled": true,
+    "privacy_status": "private",
+    "category_id": "auto",
+    "client_secrets": "automation/client_secret.json",
+    "token": "automation/token.json",
+    "made_for_kids": false
+  }
+}
